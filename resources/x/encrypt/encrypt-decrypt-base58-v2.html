@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>浏览器加密 / 解密（Base58）</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif; max-width: 760px; margin: 0 auto; padding: 24px 16px 48px; background: #f6f7f9; color: #222; line-height: 1.6; }
+  h1 { font-size: 22px; margin: 0 0 6px; }
+  .sub { color: #666; font-size: 14px; margin: 0 0 24px; }
+  .card { background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 20px; margin-bottom: 20px; }
+  .card h2 { font-size: 18px; margin: 0 0 16px; }
+  label { display: block; font-size: 14px; font-weight: 600; margin: 12px 0 6px; }
+  textarea, input[type="password"], input[type="text"] { width: 100%; padding: 10px 12px; border: 1px solid #d1d5db; border-radius: 8px; font-size: 15px; font-family: inherit; }
+  textarea { min-height: 110px; resize: vertical; word-break: break-all; }
+  textarea[readonly] { background: #f9fafb; }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .row input { flex: 1; min-width: 200px; }
+  button { border: 0; border-radius: 8px; padding: 10px 18px; font-size: 15px; cursor: pointer; background: #2563eb; color: #fff; }
+  button.secondary { background: #e5e7eb; color: #222; }
+  button:disabled { opacity: .6; cursor: wait; }
+  .actions { margin-top: 14px; display: flex; gap: 10px; flex-wrap: wrap; }
+  .status { font-size: 14px; margin-top: 10px; min-height: 20px; }
+  .status.ok { color: #15803d; }
+  .status.err { color: #dc2626; }
+  .note { font-size: 13px; color: #666; }
+</style>
+</head>
+<body>
+<h1>浏览器加密 / 解密</h1>
+<p class="sub">全部在本地浏览器内完成，不联网、不上传。加密结果为 Base58 字符串。</p>
+
+<section class="card">
+  <h2>加密</h2>
+  <label for="plainText">明文</label>
+  <textarea id="plainText" placeholder="在此输入要加密的明文"></textarea>
+  <label for="encPassword">密码</label>
+  <div class="row">
+    <input type="password" id="encPassword" placeholder="输入加密密码" autocomplete="off">
+    <button type="button" class="secondary" onclick="togglePassword('encPassword', this)">显示</button>
+  </div>
+  <div class="actions">
+    <button type="button" id="encryptBtn" onclick="doEncrypt()">加密</button>
+  </div>
+  <label for="encOutput">加密后的 Base58 字符串</label>
+  <textarea id="encOutput" readonly placeholder="点击“加密”后，这里会显示 Base58 字符串"></textarea>
+  <div class="actions">
+    <button type="button" class="secondary" onclick="copyText('encOutput')">复制加密结果</button>
+    <button type="button" class="secondary" onclick="sendToDecrypt()">送到下方解密框</button>
+  </div>
+  <p class="status" id="encStatus"></p>
+</section>
+
+<section class="card">
+  <h2>解密</h2>
+  <label for="cipherText">加密后的 Base58 字符串</label>
+  <textarea id="cipherText" placeholder="在此粘贴 Base58 字符串"></textarea>
+  <label for="decPassword">密码</label>
+  <div class="row">
+    <input type="password" id="decPassword" placeholder="输入正确的解密密码" autocomplete="off">
+    <button type="button" class="secondary" onclick="togglePassword('decPassword', this)">显示</button>
+  </div>
+  <div class="actions">
+    <button type="button" id="decryptBtn" onclick="doDecrypt()">解密</button>
+  </div>
+  <label for="decOutput">解密后的明文</label>
+  <textarea id="decOutput" readonly placeholder="点击“解密”后，这里会显示明文"></textarea>
+  <div class="actions">
+    <button type="button" class="secondary" onclick="copyText('decOutput')">复制解密结果</button>
+  </div>
+  <p class="status" id="decStatus"></p>
+</section>
+
+<p class="note">原理：密码经 PBKDF2（SHA-256，200,000 次迭代，随机 16 字节盐）派生出 256 位密钥，再用 AES-GCM（随机 12 字节 IV）加密；输出格式为 盐 + IV + 密文（含认证标签），整体再做 Base58 编码。因此同一明文和密码每次加密结果都不同，密码错误或密文被改动都会解密失败。</p>
+
+<script>
+const ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+const ALPHABET_MAP = {};
+for (let i = 0; i < ALPHABET.length; i++) ALPHABET_MAP[ALPHABET[i]] = i;
+
+function base58Encode(bytes) {
+  if (bytes.length === 0) return "";
+  let zeros = 0;
+  while (zeros < bytes.length && bytes[zeros] === 0) zeros++;
+  if (zeros === bytes.length) return "1".repeat(bytes.length);
+  const digits = [0];
+  for (let i = zeros; i < bytes.length; i++) {
+    let carry = bytes[i];
+    for (let j = 0; j < digits.length; j++) {
+      carry += digits[j] << 8;
+      digits[j] = carry % 58;
+      carry = Math.floor(carry / 58);
+    }
+    while (carry > 0) {
+      digits.push(carry % 58);
+      carry = Math.floor(carry / 58);
+    }
+  }
+  let out = "1".repeat(zeros);
+  for (let i = digits.length - 1; i >= 0; i--) out += ALPHABET[digits[i]];
+  return out;
+}
+
+function base58Decode(str) {
+  if (!str) throw new Error("Base58 字符串为空。");
+  let zeros = 0;
+  while (zeros < str.length && str[zeros] === "1") zeros++;
+  if (zeros === str.length) return new Uint8Array(str.length);
+  const bytes = [0];
+  for (let i = zeros; i < str.length; i++) {
+    const value = ALPHABET_MAP[str[i]];
+    if (value === undefined) throw new Error("Base58 字符串中包含非法字符：“" + str[i] + "”。");
+    let carry = value;
+    for (let j = 0; j < bytes.length; j++) {
+      carry += bytes[j] * 58;
+      bytes[j] = carry % 256;
+      carry = Math.floor(carry / 256);
+    }
+    while (carry > 0) {
+      bytes.push(carry % 256);
+      carry = Math.floor(carry / 256);
+    }
+  }
+  const reversed = bytes.slice().reverse();
+  while (reversed.length > 1 && reversed[0] === 0) reversed.shift();
+  const out = new Uint8Array(zeros + reversed.length);
+  out.set(reversed, zeros);
+  return out;
+}
+
+async function deriveKey(password, salt) {
+  const keyMaterial = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(password),
+    "PBKDF2",
+    false,
+    ["deriveKey"]
+  );
+  return crypto.subtle.deriveKey(
+    { name: "PBKDF2", salt: salt, iterations: 200000, hash: "SHA-256" },
+    keyMaterial,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"]
+  );
+}
+
+function setStatus(id, msg, ok) {
+  const el = document.getElementById(id);
+  el.textContent = msg;
+  el.className = "status" + (ok === true ? " ok" : ok === false ? " err" : "");
+}
+
+function togglePassword(inputId, btn) {
+  const input = document.getElementById(inputId);
+  const show = input.type === "password";
+  input.type = show ? "text" : "password";
+  btn.textContent = show ? "隐藏" : "显示";
+}
+
+async function copyText(textareaId) {
+  const el = document.getElementById(textareaId);
+  if (!el.value) return;
+  try {
+    await navigator.clipboard.writeText(el.value);
+  } catch (e) {
+    el.select();
+    document.execCommand("copy");
+  }
+}
+
+function sendToDecrypt() {
+  const v = document.getElementById("encOutput").value.trim();
+  if (!v) { setStatus("encStatus", "还没有加密结果可发送。", false); return; }
+  document.getElementById("cipherText").value = v;
+  document.getElementById("cipherText").scrollIntoView({ behavior: "smooth", block: "center" });
+  document.getElementById("decPassword").focus();
+}
+
+async function doEncrypt() {
+  const btn = document.getElementById("encryptBtn");
+  const plain = document.getElementById("plainText").value;
+  const password = document.getElementById("encPassword").value;
+  // 先清空旧结果，避免空输入或失败时残留上一次的结果被误当成新结果
+  document.getElementById("encOutput").value = "";
+  if (!plain) { setStatus("encStatus", "请先输入明文。", false); return; }
+  if (!password) { setStatus("encStatus", "请先输入密码。", false); return; }
+  btn.disabled = true;
+  setStatus("encStatus", "加密中…");
+  try {
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const key = await deriveKey(password, salt);
+    const cipherBuffer = await crypto.subtle.encrypt(
+      { name: "AES-GCM", iv: iv },
+      key,
+      new TextEncoder().encode(plain)
+    );
+    const combined = new Uint8Array(salt.length + iv.length + cipherBuffer.byteLength);
+    combined.set(salt, 0);
+    combined.set(iv, salt.length);
+    combined.set(new Uint8Array(cipherBuffer), salt.length + iv.length);
+    document.getElementById("encOutput").value = base58Encode(combined);
+    setStatus("encStatus", "加密完成。", true);
+  } catch (e) {
+    setStatus("encStatus", "加密失败：" + e.message, false);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function doDecrypt() {
+  const btn = document.getElementById("decryptBtn");
+  const input = document.getElementById("cipherText").value.trim();
+  const password = document.getElementById("decPassword").value;
+  // 先清空旧结果，避免空输入或失败时残留上一次的明文被误当成新结果
+  document.getElementById("decOutput").value = "";
+  if (!input) { setStatus("decStatus", "请先输入 Base58 字符串。", false); return; }
+  if (!password) { setStatus("decStatus", "请先输入密码。", false); return; }
+  btn.disabled = true;
+  setStatus("decStatus", "解密中…");
+  try {
+    const combined = base58Decode(input);
+    // 16 字节盐 + 12 字节 IV + 至少 16 字节 GCM 认证标签
+    if (combined.length < 16 + 12 + 16) throw new Error("Base58 字符串太短，不是本工具生成的密文。");
+    const salt = combined.slice(0, 16);
+    const iv = combined.slice(16, 28);
+    const cipher = combined.slice(28);
+    const key = await deriveKey(password, salt);
+    const plainBuffer = await crypto.subtle.decrypt({ name: "AES-GCM", iv: iv }, key, cipher);
+    document.getElementById("decOutput").value = new TextDecoder().decode(plainBuffer);
+    setStatus("decStatus", "解密完成。", true);
+  } catch (e) {
+    document.getElementById("decOutput").value = "";
+    const isAuthError = e.name === "OperationError";
+    setStatus("decStatus", isAuthError ? "解密失败：密码错误，或密文已被改动 / 不完整。" : "解密失败：" + e.message, false);
+  } finally {
+    btn.disabled = false;
+  }
+}
+</script>
+</body>
+</html>

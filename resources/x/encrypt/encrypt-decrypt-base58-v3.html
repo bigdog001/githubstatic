@@ -1,0 +1,444 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>浏览器加密 / 解密（Base58）</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif; max-width: 760px; margin: 0 auto; padding: 24px 16px 48px; background: #f6f7f9; color: #222; line-height: 1.6; }
+  h1 { font-size: 22px; margin: 0 0 6px; }
+  .sub { color: #666; font-size: 14px; margin: 0 0 24px; }
+  .card { background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 20px; margin-bottom: 20px; }
+  .card h2 { font-size: 18px; margin: 0 0 16px; }
+  label { display: block; font-size: 14px; font-weight: 600; margin: 12px 0 6px; }
+  textarea, input[type="password"], input[type="text"] { width: 100%; padding: 10px 12px; border: 1px solid #d1d5db; border-radius: 8px; font-size: 15px; font-family: inherit; }
+  textarea { min-height: 110px; resize: vertical; word-break: break-all; }
+  textarea[readonly] { background: #f9fafb; }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .row input { flex: 1; min-width: 200px; }
+  button { border: 0; border-radius: 8px; padding: 10px 18px; font-size: 15px; cursor: pointer; background: #2563eb; color: #fff; }
+  button.secondary { background: #e5e7eb; color: #222; }
+  button:disabled { opacity: .6; cursor: wait; }
+  .actions { margin-top: 14px; display: flex; gap: 10px; flex-wrap: wrap; }
+  .status { font-size: 14px; margin-top: 10px; min-height: 20px; }
+  .status.ok { color: #15803d; }
+  .status.err { color: #dc2626; }
+  .note { font-size: 13px; color: #666; }
+</style>
+</head>
+<body>
+<h1>浏览器加密 / 解密</h1>
+<p class="sub">全部在本地浏览器内完成，不联网、不上传。加密结果为 Base58 字符串。本版不再依赖 crypto.subtle，在 file://、应用内预览等非安全上下文中也能加密和解密。</p>
+
+<section class="card">
+  <h2>加密</h2>
+  <label for="plainText">明文</label>
+  <textarea id="plainText" placeholder="在此输入要加密的明文"></textarea>
+  <label for="encPassword">密码</label>
+  <div class="row">
+    <input type="password" id="encPassword" placeholder="输入加密密码" autocomplete="off">
+    <button type="button" class="secondary" onclick="togglePassword('encPassword', this)">显示</button>
+  </div>
+  <div class="actions">
+    <button type="button" id="encryptBtn" onclick="doEncrypt()">加密</button>
+  </div>
+  <label for="encOutput">加密后的 Base58 字符串</label>
+  <textarea id="encOutput" readonly placeholder="点击“加密”后，这里会显示 Base58 字符串"></textarea>
+  <div class="actions">
+    <button type="button" class="secondary" onclick="copyText('encOutput')">复制加密结果</button>
+    <button type="button" class="secondary" onclick="sendToDecrypt()">送到下方解密框</button>
+  </div>
+  <p class="status" id="encStatus"></p>
+</section>
+
+<section class="card">
+  <h2>解密</h2>
+  <label for="cipherText">加密后的 Base58 字符串</label>
+  <textarea id="cipherText" placeholder="在此粘贴 Base58 字符串"></textarea>
+  <label for="decPassword">密码</label>
+  <div class="row">
+    <input type="password" id="decPassword" placeholder="输入正确的解密密码" autocomplete="off">
+    <button type="button" class="secondary" onclick="togglePassword('decPassword', this)">显示</button>
+  </div>
+  <div class="actions">
+    <button type="button" id="decryptBtn" onclick="doDecrypt()">解密</button>
+  </div>
+  <label for="decOutput">解密后的明文</label>
+  <textarea id="decOutput" readonly placeholder="点击“解密”后，这里会显示明文"></textarea>
+  <div class="actions">
+    <button type="button" class="secondary" onclick="copyText('decOutput')">复制解密结果</button>
+  </div>
+  <p class="status" id="decStatus"></p>
+</section>
+
+<p class="note">原理（新版）：密码经纯 JS 实现的 PBKDF2-HMAC-SHA-256（100,000 次迭代，随机 16 字节盐）派生出 256 位密钥，再用纯 JS 实现的 ChaCha20-Poly1305（随机 12 字节 nonce）加密并认证；输出格式为 版本(0x01) + 盐 + nonce + 密文 + 认证标签，整体再做 Base58 编码。因此同一明文和密码每次加密结果都不同，密码错误或密文被改动都会解密失败。旧版（v1/v2）用 WebCrypto AES-GCM 生成的密文（盐 + IV + 密文）仍可在支持 crypto.subtle 的安全上下文（https / localhost）中解密；旧版密文在非安全上下文中无法解密，这是浏览器本身的限制，不是本页面的问题。</p>
+
+<script>
+const ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+const ALPHABET_MAP = {};
+for (let i = 0; i < ALPHABET.length; i++) ALPHABET_MAP[ALPHABET[i]] = i;
+
+function base58Encode(bytes) {
+  if (bytes.length === 0) return "";
+  let zeros = 0;
+  while (zeros < bytes.length && bytes[zeros] === 0) zeros++;
+  if (zeros === bytes.length) return "1".repeat(bytes.length);
+  const digits = [0];
+  for (let i = zeros; i < bytes.length; i++) {
+    let carry = bytes[i];
+    for (let j = 0; j < digits.length; j++) {
+      carry += digits[j] << 8;
+      digits[j] = carry % 58;
+      carry = Math.floor(carry / 58);
+    }
+    while (carry > 0) {
+      digits.push(carry % 58);
+      carry = Math.floor(carry / 58);
+    }
+  }
+  let out = "1".repeat(zeros);
+  for (let i = digits.length - 1; i >= 0; i--) out += ALPHABET[digits[i]];
+  return out;
+}
+
+function base58Decode(str) {
+  if (!str) throw new Error("Base58 字符串为空。");
+  let zeros = 0;
+  while (zeros < str.length && str[zeros] === "1") zeros++;
+  if (zeros === str.length) return new Uint8Array(str.length);
+  const bytes = [0];
+  for (let i = zeros; i < str.length; i++) {
+    const value = ALPHABET_MAP[str[i]];
+    if (value === undefined) throw new Error("Base58 字符串中包含非法字符：“" + str[i] + "”。");
+    let carry = value;
+    for (let j = 0; j < bytes.length; j++) {
+      carry += bytes[j] * 58;
+      bytes[j] = carry % 256;
+      carry = Math.floor(carry / 256);
+    }
+    while (carry > 0) {
+      bytes.push(carry % 256);
+      carry = Math.floor(carry / 256);
+    }
+  }
+  const reversed = bytes.slice().reverse();
+  while (reversed.length > 1 && reversed[0] === 0) reversed.shift();
+  const out = new Uint8Array(zeros + reversed.length);
+  out.set(reversed, zeros);
+  return out;
+}
+
+/* ---- 纯 JS SHA-256 / HMAC / PBKDF2（不依赖 crypto.subtle） ---- */
+function rotr32(x, n) { return (x >>> n) | (x << (32 - n)); }
+const SHA256_K = [
+0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
+function sha256(data) {
+  let h = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+  const ml = data.length;
+  const totalLen = Math.ceil((ml + 9) / 64) * 64;
+  const buf = new Uint8Array(totalLen);
+  buf.set(data); buf[ml] = 0x80;
+  const dv = new DataView(buf.buffer);
+  dv.setUint32(totalLen - 8, Math.floor(ml / 536870912));
+  dv.setUint32(totalLen - 4, (ml * 8) >>> 0);
+  const w = new Uint32Array(64);
+  for (let off = 0; off < totalLen; off += 64) {
+    for (let i = 0; i < 16; i++) w[i] = dv.getUint32(off + i * 4);
+    for (let i = 16; i < 64; i++) {
+      const s0 = rotr32(w[i-15], 7) ^ rotr32(w[i-15], 18) ^ (w[i-15] >>> 3);
+      const s1 = rotr32(w[i-2], 17) ^ rotr32(w[i-2], 19) ^ (w[i-2] >>> 10);
+      w[i] = (w[i-16] + s0 + w[i-7] + s1) | 0;
+    }
+    let a=h[0],b=h[1],c=h[2],d=h[3],e=h[4],f=h[5],g=h[6],hh=h[7];
+    for (let i = 0; i < 64; i++) {
+      const S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (hh + S1 + ch + SHA256_K[i] + w[i]) | 0;
+      const S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) | 0;
+      hh=g; g=f; f=e; e=(d + t1) | 0; d=c; c=b; b=a; a=(t1 + t2) | 0;
+    }
+    h[0]=(h[0]+a)|0; h[1]=(h[1]+b)|0; h[2]=(h[2]+c)|0; h[3]=(h[3]+d)|0;
+    h[4]=(h[4]+e)|0; h[5]=(h[5]+f)|0; h[6]=(h[6]+g)|0; h[7]=(h[7]+hh)|0;
+  }
+  const out = new Uint8Array(32);
+  const od = new DataView(out.buffer);
+  for (let i = 0; i < 8; i++) od.setUint32(i*4, h[i]);
+  return out;
+}
+function hmacSha256(key, msg) {
+  let k = key;
+  if (k.length > 64) k = sha256(k);
+  const kp = new Uint8Array(64); kp.set(k);
+  const ipad = new Uint8Array(64), opad = new Uint8Array(64);
+  for (let i = 0; i < 64; i++) { ipad[i] = kp[i] ^ 0x36; opad[i] = kp[i] ^ 0x5c; }
+  const inner = new Uint8Array(64 + msg.length); inner.set(ipad); inner.set(msg, 64);
+  const innerHash = sha256(inner);
+  const outer = new Uint8Array(64 + 32); outer.set(opad); outer.set(innerHash, 64);
+  return sha256(outer);
+}
+async function pbkdf2Sha256Async(password, salt, iterations) {
+  const saltBlock = new Uint8Array(salt.length + 4);
+  saltBlock.set(salt);
+  const sdv = new DataView(saltBlock.buffer);
+  sdv.setUint32(salt.length, 1);
+  let u = hmacSha256(password, saltBlock);
+  const t = u.slice();
+  for (let i = 1; i < iterations; i++) {
+    u = hmacSha256(password, u);
+    for (let j = 0; j < 32; j++) t[j] ^= u[j];
+    if (i % 5000 === 0) await new Promise(function(r) { setTimeout(r, 0); });
+  }
+  return t;
+}
+
+/* ---- 纯 JS ChaCha20-Poly1305（不依赖 crypto.subtle） ---- */
+function rotl32(v, n) { return ((v << n) | (v >>> (32 - n))) >>> 0; }
+function le32(buf, off) { return (buf[off] | (buf[off+1]<<8) | (buf[off+2]<<16) | (buf[off+3]<<24)) >>> 0; }
+function putLe32(buf, off, v) { buf[off]=v&0xff; buf[off+1]=(v>>>8)&0xff; buf[off+2]=(v>>>16)&0xff; buf[off+3]=(v>>>24)&0xff; }
+function quarterRound(s, a, b, c, d) {
+  s[a] = (s[a] + s[b]) >>> 0; s[d] ^= s[a]; s[d] = rotl32(s[d], 16);
+  s[c] = (s[c] + s[d]) >>> 0; s[b] ^= s[c]; s[b] = rotl32(s[b], 12);
+  s[a] = (s[a] + s[b]) >>> 0; s[d] ^= s[a]; s[d] = rotl32(s[d], 8);
+  s[c] = (s[c] + s[d]) >>> 0; s[b] ^= s[c]; s[b] = rotl32(s[b], 7);
+}
+function chachaBlock(key, counter, nonce) {
+  const st = new Uint32Array(16);
+  st[0]=0x61707865; st[1]=0x3320646e; st[2]=0x79622d32; st[3]=0x6b206574;
+  for (let i = 0; i < 8; i++) st[4+i] = le32(key, i*4);
+  st[12]=counter>>>0; st[13]=le32(nonce,0); st[14]=le32(nonce,4); st[15]=le32(nonce,8);
+  const w = st.slice();
+  for (let i = 0; i < 10; i++) {
+    quarterRound(w,0,4,8,12); quarterRound(w,1,5,9,13); quarterRound(w,2,6,10,14); quarterRound(w,3,7,11,15);
+    quarterRound(w,0,5,10,15); quarterRound(w,1,6,11,12); quarterRound(w,2,7,8,13); quarterRound(w,3,4,9,14);
+  }
+  const out = new Uint8Array(64);
+  for (let i = 0; i < 16; i++) putLe32(out, i*4, (w[i] + st[i]) >>> 0);
+  return out;
+}
+function chachaXor(key, nonce, counterStart, data) {
+  const out = new Uint8Array(data.length);
+  let counter = counterStart >>> 0;
+  for (let off = 0; off < data.length; off += 64) {
+    const ks = chachaBlock(key, counter++, nonce);
+    const n = Math.min(64, data.length - off);
+    for (let i = 0; i < n; i++) out[off+i] = data[off+i] ^ ks[i];
+  }
+  return out;
+}
+function bytesLeToBigInt(bytes) {
+  let n = 0n;
+  for (let i = bytes.length - 1; i >= 0; i--) n = (n << 8n) | BigInt(bytes[i]);
+  return n;
+}
+function bigIntToLeBytes(n, len) {
+  const out = new Uint8Array(len);
+  for (let i = 0; i < len; i++) { out[i] = Number(n & 0xffn); n >>= 8n; }
+  return out;
+}
+function poly1305(msg, key) {
+  const rBytes = key.slice(0, 16);
+  rBytes[3] &= 15; rBytes[7] &= 15; rBytes[11] &= 15; rBytes[15] &= 15;
+  rBytes[4] &= 252; rBytes[8] &= 252; rBytes[12] &= 252;
+  const r = bytesLeToBigInt(rBytes);
+  const s = bytesLeToBigInt(key.slice(16, 32));
+  const p = (1n << 130n) - 5n;
+  let acc = 0n;
+  for (let off = 0; off < msg.length; off += 16) {
+    const chunk = msg.slice(off, off+16);
+    const buf = new Uint8Array(chunk.length + 1);
+    buf.set(chunk); buf[chunk.length] = 1;
+    const n = bytesLeToBigInt(buf);
+    acc = ((acc + n) * r) % p;
+  }
+  const tagNum = (acc + s) & ((1n << 128n) - 1n);
+  return bigIntToLeBytes(tagNum, 16);
+}
+function pad16(len) { return (16 - (len % 16)) % 16; }
+function le64(n) {
+  const out = new Uint8Array(8);
+  let v = BigInt(n);
+  for (let i = 0; i < 8; i++) { out[i] = Number(v & 0xffn); v >>= 8n; }
+  return out;
+}
+function chachaPolyEncrypt(key, nonce, plaintext) {
+  const polyKey = chachaBlock(key, 0, nonce).slice(0, 32);
+  const ciphertext = chachaXor(key, nonce, 1, plaintext);
+  const macLen = ciphertext.length + pad16(ciphertext.length) + 16;
+  const mac = new Uint8Array(macLen);
+  mac.set(ciphertext, 0);
+  mac.set(le64(0), ciphertext.length + pad16(ciphertext.length));
+  mac.set(le64(ciphertext.length), ciphertext.length + pad16(ciphertext.length) + 8);
+  const tag = poly1305(mac, polyKey);
+  return { ciphertext: ciphertext, tag: tag };
+}
+function chachaPolyDecrypt(key, nonce, ciphertext, tag) {
+  const polyKey = chachaBlock(key, 0, nonce).slice(0, 32);
+  const macLen = ciphertext.length + pad16(ciphertext.length) + 16;
+  const mac = new Uint8Array(macLen);
+  mac.set(ciphertext, 0);
+  mac.set(le64(0), ciphertext.length + pad16(ciphertext.length));
+  mac.set(le64(ciphertext.length), ciphertext.length + pad16(ciphertext.length) + 8);
+  const expected = poly1305(mac, polyKey);
+  let diff = 0;
+  for (let i = 0; i < 16; i++) diff |= expected[i] ^ tag[i];
+  if (diff !== 0) { const e = new Error("auth failed"); e.name = "OperationError"; throw e; }
+  return chachaXor(key, nonce, 1, ciphertext);
+}
+
+/* ---- 格式与随机数 ---- */
+const NEW_VERSION = 1;
+const NEW_ITERATIONS = 100000;
+function hasSubtle() {
+  try { return typeof crypto !== "undefined" && !!crypto.subtle && typeof crypto.subtle.importKey === "function"; }
+  catch (e) { return false; }
+}
+function randomBytes(n) {
+  const out = new Uint8Array(n);
+  try {
+    if (typeof crypto !== "undefined" && crypto.getRandomValues) { crypto.getRandomValues(out); return out; }
+  } catch (e) {}
+  for (let i = 0; i < n; i++) out[i] = Math.floor(Math.random() * 256);
+  return out;
+}
+async function encryptNew(plainBytes, passwordBytes) {
+  const salt = randomBytes(16);
+  const nonce = randomBytes(12);
+  const key = await pbkdf2Sha256Async(passwordBytes, salt, NEW_ITERATIONS);
+  const res = chachaPolyEncrypt(key, nonce, plainBytes);
+  const combined = new Uint8Array(1 + 16 + 12 + res.ciphertext.length + 16);
+  combined[0] = NEW_VERSION;
+  combined.set(salt, 1);
+  combined.set(nonce, 17);
+  combined.set(res.ciphertext, 29);
+  combined.set(res.tag, 29 + res.ciphertext.length);
+  return combined;
+}
+async function decryptNew(combined, passwordBytes) {
+  if (combined.length < 45) throw new Error("Base58 字符串太短，不是本工具生成的密文。");
+  const salt = combined.slice(1, 17);
+  const nonce = combined.slice(17, 29);
+  const tag = combined.slice(combined.length - 16);
+  const ciphertext = combined.slice(29, combined.length - 16);
+  const key = await pbkdf2Sha256Async(passwordBytes, salt, NEW_ITERATIONS);
+  return chachaPolyDecrypt(key, nonce, ciphertext, tag);
+}
+async function decryptLegacy(combined, password) {
+  if (!hasSubtle()) throw new Error("这是旧版 AES-GCM 密文，需要在安全上下文（https 或 localhost）中打开才能解密；当前页面不在安全上下文中，无法使用 crypto.subtle。");
+  if (combined.length < 44) throw new Error("Base58 字符串太短，不是本工具生成的密文。");
+  const salt = combined.slice(0, 16);
+  const iv = combined.slice(16, 28);
+  const cipher = combined.slice(28);
+  const keyMaterial = await crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveKey"]);
+  const key = await crypto.subtle.deriveKey({ name: "PBKDF2", salt: salt, iterations: 200000, hash: "SHA-256" }, keyMaterial, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+  const plainBuffer = await crypto.subtle.decrypt({ name: "AES-GCM", iv: iv }, key, cipher);
+  return new Uint8Array(plainBuffer);
+}
+
+function setStatus(id, msg, ok) {
+  const el = document.getElementById(id);
+  el.textContent = msg;
+  el.className = "status" + (ok === true ? " ok" : ok === false ? " err" : "");
+}
+
+function togglePassword(inputId, btn) {
+  const input = document.getElementById(inputId);
+  const show = input.type === "password";
+  input.type = show ? "text" : "password";
+  btn.textContent = show ? "隐藏" : "显示";
+}
+
+async function copyText(textareaId) {
+  const el = document.getElementById(textareaId);
+  if (!el.value) return;
+  try {
+    await navigator.clipboard.writeText(el.value);
+  } catch (e) {
+    el.select();
+    document.execCommand("copy");
+  }
+}
+
+function sendToDecrypt() {
+  const v = document.getElementById("encOutput").value.trim();
+  if (!v) { setStatus("encStatus", "还没有加密结果可发送。", false); return; }
+  document.getElementById("cipherText").value = v;
+  document.getElementById("cipherText").scrollIntoView({ behavior: "smooth", block: "center" });
+  document.getElementById("decPassword").focus();
+}
+
+async function doEncrypt() {
+  const btn = document.getElementById("encryptBtn");
+  const plain = document.getElementById("plainText").value;
+  const password = document.getElementById("encPassword").value;
+  document.getElementById("encOutput").value = "";
+  if (!plain) { setStatus("encStatus", "请先输入明文。", false); return; }
+  if (!password) { setStatus("encStatus", "请先输入密码。", false); return; }
+  btn.disabled = true;
+  setStatus("encStatus", "加密中…（纯 JS 密钥派生约需几秒，请稍等）");
+  try {
+    const combined = await encryptNew(new TextEncoder().encode(plain), new TextEncoder().encode(password));
+    document.getElementById("encOutput").value = base58Encode(combined);
+    setStatus("encStatus", "加密完成。", true);
+  } catch (e) {
+    setStatus("encStatus", "加密失败：" + e.message, false);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function doDecrypt() {
+  const btn = document.getElementById("decryptBtn");
+  const input = document.getElementById("cipherText").value.trim();
+  const password = document.getElementById("decPassword").value;
+  document.getElementById("decOutput").value = "";
+  if (!input) { setStatus("decStatus", "请先输入 Base58 字符串。", false); return; }
+  if (!password) { setStatus("decStatus", "请先输入密码。", false); return; }
+  btn.disabled = true;
+  setStatus("decStatus", "解密中…");
+  try {
+    const combined = base58Decode(input);
+    const passwordBytes = new TextEncoder().encode(password);
+    let plainBytes = null;
+    if (combined.length >= 45 && combined[0] === NEW_VERSION) {
+      try {
+        plainBytes = await decryptNew(combined, passwordBytes);
+      } catch (newErr) {
+        if (hasSubtle()) {
+          // 可能是旧版密文恰好以 0x01 开头，退回旧版再试一次
+          try { plainBytes = await decryptLegacy(combined, password); }
+          catch (legacyErr) { throw newErr; }
+        } else {
+          throw newErr;
+        }
+      }
+    } else {
+      plainBytes = await decryptLegacy(combined, password);
+    }
+    document.getElementById("decOutput").value = new TextDecoder().decode(plainBytes);
+    setStatus("decStatus", "解密完成。", true);
+  } catch (e) {
+    document.getElementById("decOutput").value = "";
+    if (e.message && e.message.indexOf("旧版 AES-GCM") !== -1) {
+      setStatus("decStatus", "解密失败：" + e.message, false);
+    } else if (e.name === "OperationError") {
+      setStatus("decStatus", "解密失败：密码错误，或密文已被改动 / 不完整。", false);
+    } else {
+      setStatus("decStatus", "解密失败：" + e.message, false);
+    }
+  } finally {
+    btn.disabled = false;
+  }
+}
+</script>
+</body>
+</html>
