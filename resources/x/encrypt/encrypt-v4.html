@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AES 加密 / 解密（Base58）</title>
+<style>
+  body{font-family:system-ui,sans-serif;max-width:720px;margin:40px auto;padding:0 16px;color:#222}
+  h2{margin-top:32px}
+  textarea,input{width:100%;box-sizing:border-box;padding:8px;font-size:14px;margin:6px 0 12px;border:1px solid #ccc;border-radius:6px}
+  textarea{height:90px;resize:vertical}
+  button{padding:8px 20px;font-size:14px;border:0;border-radius:6px;background:#2563eb;color:#fff;cursor:pointer}
+  .out{word-break:break-all;background:#f4f4f5;padding:10px;border-radius:6px;min-height:20px;white-space:pre-wrap}
+  .err{color:#dc2626}
+  .meter{height:8px;background:#e5e7eb;border-radius:4px;overflow:hidden;margin-top:-6px}
+  #bar{height:100%;width:0;transition:width .2s,background .2s}
+  .gen{font-size:13px;margin:-4px 0 10px;display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+  .gen label{display:inline-flex;align-items:center;gap:3px}
+  .gen input[type=checkbox]{width:auto;margin:0}
+  .gen button{padding:5px 12px;font-size:13px}
+  .hint{font-size:13px;margin:6px 0 12px;color:#555}
+</style>
+</head>
+<body>
+<h1>AES-GCM 加密 / 解密（Base58 输出）</h1>
+
+<h2>加密</h2>
+<label>明文</label>
+<textarea id="plain"></textarea>
+<label>密码</label>
+<input id="encPwd" type="password">
+<div class="gen">
+  长度 <input id="genLen" type="number" min="8" max="128" value="20" style="width:70px;margin:0 8px 0 4px">
+  <label><input type="checkbox" id="gLower" checked> 小写</label>
+  <label><input type="checkbox" id="gUpper" checked> 大写</label>
+  <label><input type="checkbox" id="gDigit" checked> 数字</label>
+  <label><input type="checkbox" id="gSym" checked> 符号</label>
+  <button id="genBtn" type="button">生成随机密码</button>
+  <label><input type="checkbox" id="showPwd"> 显示密码</label>
+</div>
+<div class="meter"><div id="bar"></div></div>
+<div id="strength" class="hint"></div>
+<button id="encBtn">加密</button>
+<p>加密结果（Base58）：</p>
+<div id="encOut" class="out"></div>
+<button id="copyBtn" type="button" style="margin-top:8px">复制密文</button> <span id="copyMsg" class="hint"></span>
+
+<h2>解密</h2>
+<label>密文（Base58）</label>
+<textarea id="cipher"></textarea>
+<label>密码</label>
+<input id="decPwd" type="password">
+<button id="decBtn">解密</button>
+<p>解密结果：</p>
+<div id="decOut" class="out"></div>
+
+<script>
+const ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+
+function base58Encode(bytes) {
+  let zeros = 0;
+  while (zeros < bytes.length && bytes[zeros] === 0) zeros++;
+  let n = 0n;
+  for (const b of bytes) n = n * 256n + BigInt(b);
+  let s = '';
+  while (n > 0n) { s = ALPHABET[Number(n % 58n)] + s; n /= 58n; }
+  return '1'.repeat(zeros) + s;
+}
+
+function base58Decode(str) {
+  str = str.trim();
+  let zeros = 0;
+  while (zeros < str.length && str[zeros] === '1') zeros++;
+  let n = 0n;
+  for (const c of str) {
+    const i = ALPHABET.indexOf(c);
+    if (i < 0) throw new Error('包含非法 Base58 字符：' + c);
+    n = n * 58n + BigInt(i);
+  }
+  const out = [];
+  while (n > 0n) { out.unshift(Number(n % 256n)); n /= 256n; }
+  return new Uint8Array([...new Array(zeros).fill(0), ...out]);
+}
+
+async function deriveKey(password, salt) {
+  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey(
+    { name: 'PBKDF2', salt, iterations: 200000, hash: 'SHA-256' },
+    base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+
+// 输出格式：salt(16) + iv(12) + 密文(含 GCM 认证标签)，整体 Base58 编码
+async function encrypt(plaintext, password) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const key = await deriveKey(password, salt);
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(plaintext)));
+  const all = new Uint8Array(salt.length + iv.length + ct.length);
+  all.set(salt, 0); all.set(iv, 16); all.set(ct, 28);
+  return base58Encode(all);
+}
+
+async function decrypt(b58, password) {
+  const all = base58Decode(b58);
+  if (all.length < 29) throw new Error('密文长度不正确');
+  const salt = all.slice(0, 16), iv = all.slice(16, 28), ct = all.slice(28);
+  const key = await deriveKey(password, salt);
+  try {
+    const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ct);
+    return new TextDecoder().decode(pt);
+  } catch {
+    throw new Error('解密失败：密码错误或密文已损坏');
+  }
+}
+
+function passwordStrength(pwd) {
+  if (!pwd) return null;
+  let pool = 0;
+  if (/[a-z]/.test(pwd)) pool += 26;
+  if (/[A-Z]/.test(pwd)) pool += 26;
+  if (/[0-9]/.test(pwd)) pool += 10;
+  if (/[^a-zA-Z0-9]/.test(pwd)) pool += 33;
+  if (/[^\x00-\x7f]/.test(pwd)) pool += 100;
+  let bits = [...pwd].length * Math.log2(pool || 1);
+  const common = ['123456','password','qwerty','111111','abc123','iloveyou','admin','letmein','000000','888888','666666'];
+  if (common.some(c => pwd.toLowerCase().includes(c))) bits = Math.min(bits, 20);
+  if (/^(.)\1+$/.test(pwd)) bits = Math.min(bits, 10);
+  if (/^\d+$/.test(pwd)) bits = Math.min(bits, [...pwd].length * 3.32);
+  const levels = [
+    [28, '很弱', '#dc2626', '几乎可以瞬间被猜出'],
+    [36, '弱', '#f97316', '可能几分钟到几小时被破解'],
+    [60, '中等', '#eab308', '需要大量算力，建议再长一些'],
+    [80, '强', '#22c55e', '现实中很难被破解'],
+    [Infinity, '很强', '#15803d', '以现有技术基本无法破解']
+  ];
+  const [, label, color, desc] = levels.find(l => bits < l[0]);
+  return { bits: Math.round(bits), label, color, desc, pct: Math.min(100, bits / 100 * 100) };
+}
+
+document.getElementById('encPwd').addEventListener('input', e => {
+  const r = passwordStrength(e.target.value);
+  const bar = document.getElementById('bar'), t = document.getElementById('strength');
+  if (!r) { bar.style.width = '0'; t.textContent = ''; return; }
+  bar.style.width = r.pct + '%'; bar.style.background = r.color;
+  t.innerHTML = '密码强度：<b style="color:' + r.color + '">' + r.label + '</b>（约 ' + r.bits + ' 位熵），' + r.desc +
+    (r.bits < 60 ? '。建议使用 12 位以上，混合大小写字母、数字和符号。' : '。');
+});
+
+function randomPassword(len, sets) {
+  const chars = sets.join('');
+  if (!chars) throw new Error('请至少选择一种字符类型');
+  const pick = set => {
+    const max = 256 - (256 % set.length), b = new Uint8Array(1);
+    do { crypto.getRandomValues(b); } while (b[0] >= max);
+    return set[b[0] % set.length];
+  };
+  const out = sets.map(pick);               // 保证每种选中的类型至少出现一次
+  while (out.length < len) out.push(pick(chars));
+  for (let i = out.length - 1; i > 0; i--) { // 安全洗牌
+    const j = crypto.getRandomValues(new Uint32Array(1))[0] % (i + 1);
+    [out[i], out[j]] = [out[j], out[i]];
+  }
+  return out.join('');
+}
+
+document.getElementById('genBtn').onclick = () => {
+  const sets = [];
+  if (gLower.checked) sets.push('abcdefghijklmnopqrstuvwxyz');
+  if (gUpper.checked) sets.push('ABCDEFGHIJKLMNOPQRSTUVWXYZ');
+  if (gDigit.checked) sets.push('0123456789');
+  if (gSym.checked) sets.push('!@#$%^&*()-_=+[]{};:,.?/~');
+  const len = Math.max(8, Math.min(128, parseInt(genLen.value) || 20));
+  const t = document.getElementById('strength');
+  try {
+    const pwd = randomPassword(len, sets);
+    encPwd.value = pwd; encPwd.type = 'text'; showPwd.checked = true;
+    encPwd.dispatchEvent(new Event('input'));
+    t.innerHTML += '<br>已生成随机密码，请务必妥善保存，忘记后无法解密。';
+  } catch (e) { t.innerHTML = '<span class="err">' + e.message + '</span>'; }
+};
+
+document.getElementById('showPwd').onchange = e => {
+  encPwd.type = e.target.checked ? 'text' : 'password';
+};
+
+document.getElementById('copyBtn').onclick = async () => {
+  const text = document.getElementById('encOut').textContent;
+  const msg = document.getElementById('copyMsg');
+  if (!text || document.getElementById('encOut').classList.contains('err')) { msg.textContent = '还没有可复制的密文'; return; }
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = text; document.body.appendChild(ta); ta.select();
+    document.execCommand('copy'); ta.remove();
+  }
+  msg.textContent = '已复制到剪贴板';
+  setTimeout(() => msg.textContent = '', 2000);
+};
+
+function show(el, text, isErr) { el.textContent = text; el.className = 'out' + (isErr ? ' err' : ''); }
+
+document.getElementById('encBtn').onclick = async () => {
+  const out = document.getElementById('encOut');
+  const p = document.getElementById('plain').value, pwd = document.getElementById('encPwd').value;
+  if (!p || !pwd) return show(out, '请输入明文和密码', true);
+  try { show(out, await encrypt(p, pwd)); } catch (e) { show(out, e.message, true); }
+};
+
+document.getElementById('decBtn').onclick = async () => {
+  const out = document.getElementById('decOut');
+  const c = document.getElementById('cipher').value, pwd = document.getElementById('decPwd').value;
+  if (!c || !pwd) return show(out, '请输入密文和密码', true);
+  try { show(out, await decrypt(c, pwd)); } catch (e) { show(out, e.message, true); }
+};
+</script>
+</body>
+</html>
