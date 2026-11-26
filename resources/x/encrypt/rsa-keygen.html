@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RSA 加解密工具</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 960px; margin: 0 auto; padding: 16px; color: #222; background: #fff; }
+  .row { display: flex; flex-wrap: wrap; gap: 16px; align-items: end; }
+  label { display: block; font-size: 14px; margin-bottom: 4px; }
+  select, button { font-size: 14px; padding: 6px 12px; }
+  .keys { display: flex; flex-wrap: wrap; gap: 16px; margin-top: 16px; }
+  .key { flex: 1 1 400px; min-width: 0; }
+  textarea { width: 100%; height: 420px; box-sizing: border-box; font: 12px/1.4 monospace; margin: 4px 0 8px; }
+  #status { min-height: 1.4em; }
+  .crypt textarea { height: 100px; }
+  .crypt label { margin-top: 12px; }
+</style>
+</head>
+<body>
+  <h1>RSA 密钥生成与加解密</h1>
+  <p>密钥在本机浏览器内生成，本页面不发送任何数据。</p>
+
+  <div class="row">
+    <div>
+      <label for="bits">密钥长度（位）</label>
+      <select id="bits">
+        <option value="2048" selected>2048</option>
+        <option value="3072">3072</option>
+        <option value="4096">4096</option>
+      </select>
+    </div>
+    <div>
+      <label for="exponent">公钥指数 e</label>
+      <select id="exponent">
+        <option value="65537" selected>65537（推荐）</option>
+        <option value="3">3（仅兼容旧系统）</option>
+      </select>
+    </div>
+    <button id="run">运行</button>
+  </div>
+  <p id="status" role="status"></p>
+
+  <div class="keys">
+    <div class="key">
+      <label for="publicKey">公钥（SPKI / X.509 PEM）</label>
+      <textarea id="publicKey" spellcheck="false"></textarea>
+      <button data-copy="publicKey">复制</button>
+      <button data-download="publicKey" data-name="public_key.pem">下载</button>
+    </div>
+    <div class="key">
+      <label for="privateKey">私钥（PKCS#8 PEM，未加密，请妥善保管）</label>
+      <textarea id="privateKey" spellcheck="false"></textarea>
+      <button data-copy="privateKey">复制</button>
+      <button data-download="privateKey" data-name="private_key.pem">下载</button>
+    </div>
+  </div>
+
+  <div class="crypt">
+    <h2>加密与解密（RSA-OAEP，SHA-256）</h2>
+    <label for="plain">明文</label>
+    <textarea id="plain" placeholder="请输入要加密的字符串"></textarea>
+    <button id="encrypt">用公钥加密</button>
+
+    <label for="cipher">密文（Base64）</label>
+    <textarea id="cipher" spellcheck="false"></textarea>
+    <button id="decrypt">用私钥解密</button>
+
+    <label for="result">解密结果</label>
+    <textarea id="result" readonly></textarea>
+    <p id="cryptStatus" role="status"></p>
+  </div>
+
+<script>
+const $ = id => document.getElementById(id);
+
+// DER 二进制 -> PEM（Base64，每行 64 个字符）
+function toPem(buffer, label) {
+  const base64 = btoa(String.fromCharCode(...new Uint8Array(buffer)));
+  const lines = base64.match(/.{1,64}/g).join("\n");
+  return `-----BEGIN ${label}-----\n${lines}\n-----END ${label}-----\n`;
+}
+
+// 整数 -> 大端字节数组，例如 65537 -> [1, 0, 1]
+function toBytes(n) {
+  const bytes = [];
+  for (; n > 0; n = Math.floor(n / 256)) bytes.unshift(n % 256);
+  return new Uint8Array(bytes);
+}
+
+async function generate() {
+  for (const id of ["publicKey", "privateKey", "cipher", "result"]) $(id).value = "";
+  $("cryptStatus").textContent = "";
+
+  if (!window.crypto || !crypto.subtle) {
+    $("status").textContent = "当前环境不支持 Web Crypto，请通过 HTTPS、localhost 或本地文件打开。";
+    return;
+  }
+
+  $("run").disabled = true;
+  $("status").textContent = "正在生成，请稍候…";
+  try {
+    // 导出的 PEM 不记录填充方式和哈希，这里的算法名只是 API 的要求
+    const pair = await crypto.subtle.generateKey(
+      {
+        name: "RSA-OAEP",
+        modulusLength: Number($("bits").value),
+        publicExponent: toBytes(Number($("exponent").value)),
+        hash: "SHA-256"
+      },
+      true,                     // 允许导出
+      ["encrypt", "decrypt"]
+    );
+    const spki = await crypto.subtle.exportKey("spki", pair.publicKey);
+    const pkcs8 = await crypto.subtle.exportKey("pkcs8", pair.privateKey);
+    $("publicKey").value = toPem(spki, "PUBLIC KEY");
+    $("privateKey").value = toPem(pkcs8, "PRIVATE KEY");
+    $("status").textContent = "生成完成。";
+  } catch (e) {
+    $("status").textContent = "生成失败：" + e.name + " " + e.message;
+  } finally {
+    $("run").disabled = false;
+  }
+}
+
+$("run").addEventListener("click", generate);
+
+// PEM -> DER 二进制
+function fromPem(pem, label) {
+  const match = pem.match(new RegExp(`-----BEGIN ${label}-----([\\s\\S]+?)-----END ${label}-----`));
+  if (!match) throw new Error(`请先生成密钥，或粘贴含 BEGIN ${label} 的 PEM`);
+  return fromBase64(match[1]);
+}
+
+function fromBase64(text) {
+  return Uint8Array.from(atob(text.replace(/\s/g, "")), c => c.charCodeAt(0));
+}
+
+const OAEP = { name: "RSA-OAEP", hash: "SHA-256" };
+
+async function encrypt() {
+  $("cipher").value = "";
+  $("result").value = "";
+  try {
+    if (!$("plain").value) throw new Error("请输入明文");
+    const key = await crypto.subtle.importKey(
+      "spki", fromPem($("publicKey").value, "PUBLIC KEY"), OAEP, false, ["encrypt"]);
+    const data = new TextEncoder().encode($("plain").value);
+    // OAEP-SHA256 的明文上限 = 模数字节数 - 66
+    const max = Math.ceil(key.algorithm.modulusLength / 8) - 66;
+    if (data.length > max) {
+      throw new Error(`明文为 ${data.length} 字节，超过当前密钥上限 ${max} 字节`);
+    }
+    const encrypted = await crypto.subtle.encrypt({ name: "RSA-OAEP" }, key, data);
+    $("cipher").value = btoa(String.fromCharCode(...new Uint8Array(encrypted)));
+    $("cryptStatus").textContent = `加密成功（明文 ${data.length} / ${max} 字节）。`;
+  } catch (e) {
+    $("cryptStatus").textContent = "加密失败：" + (e.message || e.name);
+  }
+}
+
+async function decrypt() {
+  $("result").value = "";
+  try {
+    if (!$("cipher").value.trim()) throw new Error("没有可解密的密文");
+    const key = await crypto.subtle.importKey(
+      "pkcs8", fromPem($("privateKey").value, "PRIVATE KEY"), OAEP, false, ["decrypt"]);
+    const decrypted = await crypto.subtle.decrypt(
+      { name: "RSA-OAEP" }, key, fromBase64($("cipher").value));
+    $("result").value = new TextDecoder().decode(decrypted);
+    $("cryptStatus").textContent = "解密成功。";
+  } catch (e) {
+    const reason = e.name === "OperationError" ? "私钥与密文不匹配，或密文已被改动" : (e.message || e.name);
+    $("cryptStatus").textContent = "解密失败：" + reason;
+  }
+}
+
+$("encrypt").addEventListener("click", encrypt);
+$("decrypt").addEventListener("click", decrypt);
+
+document.querySelectorAll("[data-copy]").forEach(button => {
+  button.addEventListener("click", async () => {
+    const box = $(button.dataset.copy);
+    if (!box.value) return;
+    try {
+      await navigator.clipboard.writeText(box.value);
+      $("status").textContent = "已复制。";
+    } catch {
+      box.select();
+      $("status").textContent = "无法自动复制，文本已选中，请手动复制。";
+    }
+  });
+});
+
+document.querySelectorAll("[data-download]").forEach(button => {
+  button.addEventListener("click", () => {
+    const text = $(button.dataset.download).value;
+    if (!text) return;
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(new Blob([text], { type: "application/x-pem-file" }));
+    link.download = button.dataset.name;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  });
+});
+</script>
+</body>
+</html>
